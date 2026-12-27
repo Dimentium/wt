@@ -1,0 +1,30 @@
+#!/bin/bash
+# A stand-in for hc of herdr-core: each terminal is a JSON file in $HC_STUB, every call is in log.
+echo "hc $*" >>"$HC_STUB/log"
+case "$1" in
+    ls)
+        cat "$HC_STUB"/*.json 2>/dev/null | jq -s '{terminals: map({address, state})}'
+        ;;
+    get)
+        for a in "$@"; do last=$a; [ "${a#t}" = "$a" ] || address=$a; done
+        cat "$HC_STUB/${address:-$last}.json"
+        ;;
+    run)
+        shift
+        [ ! -e "$HC_STUB/refuse" ] || { echo '{"error":"no room"}'; exit 1; }
+        n=1
+        while [ -e "$HC_STUB/t$n.json" ]; do n=$((n + 1)); done
+        cwd=""
+        labels='{}'
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --cwd) cwd=$2; shift ;;
+                --label) labels="$(jq -c --arg k "${2%%=*}" --arg v "${2#*=}" '.[$k] = $v' <<<"$labels")"; shift ;;
+            esac
+            shift
+        done
+        jq -n --arg a "t$n" --arg cwd "$cwd" --argjson labels "$labels" \
+            '{address: $a, state: "live", cwd: $cwd, foreground: {cwd: $cwd, name: "fish", pid: 1}, pid: 1,
+              status: {state: null, app: null}, labels: $labels}' | tee "$HC_STUB/t$n.json"
+        ;;
+esac

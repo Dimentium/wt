@@ -1,0 +1,1046 @@
+#!/usr/bin/env bash
+# wt - the worktrees of the tasks of a repository.
+#
+#   wt new [OPTIONS] [BASE] [NAME]   start a task: a new branch in its own worktree, with task memory
+#   wt get [OPTIONS] [NAME]          make a worktree for a branch that is already on origin
+#   wt open [OPTIONS] [NAME]         open a worktree: in this terminal or in a space of Herdr
+#   wt list                          show the worktrees of the repository (also: wt ls)
+#   wt done [OPTIONS] [NAME]         close a finished task: checks, the archive of its memory, then the
+#                                    worktree and the local branch are removed
+#
+# Why: a repository with several release lines has no right default base. "wt new" always takes the
+# base from a fresh origin and remembers it as the release line of the branch, so that neither a person
+# nor an agent has to guess it later.
+#
+# Works with bash 3.2 (macOS) and on Linux. Needs git 2.31 or later, 2.38 to see a squash merge.
+# Not required: fzf (the choices), hc of herdr-core with jq (the spaces of Herdr), and task-memory of
+# lorebook-keeper (the memory of a task).
+
+set -u
+
+# The release lines of origin: read_origin fills them.
+all=()
+lines=()
+line_ids=()
+pattern=""
+ALL_BRANCHES='[all branches]'
+TAB="$(printf '\t')"
+
+die() {
+    echo "wt: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "wt: $*" >&2
+}
+
+usage_short() {
+    cat <<'EOF'
+usage: wt COMMAND [OPTIONS] [ARGUMENTS]
+
+  new [BASE] [NAME]   start a task: a new branch in its own worktree, with task memory
+  get [NAME]          make a worktree for a branch that is already on origin
+  open [NAME]         open a worktree in this terminal or in a space of Herdr
+  list, ls            show the worktrees of the repository
+  done [NAME]         close a finished task: remove the worktree and the local branch
+
+What is not given is asked. wt --help has the options and the settings.
+EOF
+}
+
+usage() {
+    cat <<'EOF'
+usage: wt new  [--here | --new-space | --no-open] [BASE] [NAME]
+       wt get  [--here | --new-space | --no-open] [NAME]
+       wt open [--here | --new-space] [NAME]
+       wt list | wt ls
+       wt done [-n] [--yes | --no-distill] [NAME]
+
+wt new   creates the branch NAME from BASE in a new worktree and makes its task memory.
+  BASE   a release line (13-1, 13_1 or 13.1), a branch of origin or any ref. A branch of origin
+         is preferred to a local one. Not given: the release lines are offered, the newest first.
+  NAME   the new branch; the directory gets the same name. It starts with the release line of the
+         base (13-1-... or 13_1_...), has no "/" and exists neither here nor on origin.
+  The base becomes the release line of the branch, the target of its merge:
+         git config branch.NAME.wtReleaseLine
+
+wt get   makes a worktree for a branch that is on origin: a task of another machine or of a
+         colleague. It makes no task memory, since the branch may be there only for a look.
+  NAME   the branch. Not given: the branches of origin without a worktree are offered.
+         The release line comes from the name; when it is not clear, it is asked and may be skipped.
+
+wt open  opens an existing worktree.
+  NAME   the branch or the directory name. Not given: the worktrees are offered.
+         When spaces of Herdr show it already, a menu offers them, this terminal, a new space and
+         nothing.
+
+Where new, get and open open the worktree:
+  --here        in this terminal (the fish function wt changes the directory)
+  --new-space   in a new space of Herdr. From an agent it stays in the background, and the address
+                of its terminal is printed: hc send ADDRESS 'COMMAND' starts something there
+  --no-open     nowhere
+  Not given: what git config wt.openMode says (here, new-space or no-open), else a new space in
+  Herdr and this terminal elsewhere. A command of an agent opens nothing unless it is told to.
+
+wt list  shows the branch, its release line, the state and the directory. A line with "?" is taken
+         from the name of the branch, "?" alone is not known. The state is the number of changed
+         files, the relation to the branch on origin as the last fetch saw it ("gone": deleted
+         there), and "merged" when the release line has the changes, also after a squash merge.
+
+wt done  closes a finished task. It fetches origin, shows what it found and asks.
+  NAME            the branch or the directory name. Not given: the current worktree
+  -n, --dry-run   show the checks and the plan, remove nothing
+  --yes           do not ask; only for a task without any warning
+  --no-distill    close it although its memory is not distilled. The archive keeps it for
+                  /distill pending. Only for a person in a terminal
+  Refused: the main checkout, the default branch, a release line, a detached HEAD, changes that
+  are not committed, commits that are only here, and task memory that is not distilled.
+  The memory goes to the archive of task-memory, the branch on origin stays, terminals stay open.
+
+Settings (git config, --global or for one repository):
+  wt.linePattern  which branches of origin are release lines: a regular expression, group 1 is the
+                  version, such as '^release_([0-9]+(_[0-9]+)*)$'. Without it there are none
+  wt.openMode     here, new-space or no-open
+
+Where a worktree goes:  <dir>/.bare (bare layout)   <dir>/<NAME>
+                        <repo>/.git (normal clone)  <repo>.worktrees/<NAME>
+EOF
+}
+
+# ------------------------------------------------------------------------------------- the repository
+
+# A version with one separator: 13.1 and 13-1 are 13_1.
+norm() {
+    printf '%s' "$1" | tr '.-' '__'
+}
+
+# The common git directory is the same from the main checkout, from a worktree and from the bare
+# directory. Sets: common, root, wtdir, repo.
+find_repo() {
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+        || die "$PWD is not inside a git repository"
+    case "$(basename "$common")" in
+        .bare) root="$(dirname "$common")"; wtdir="$root" ;;
+        .git)  root="$(dirname "$common")"; wtdir="$root.worktrees" ;;
+        *)     root="$common"; wtdir="${common%.git}.worktrees" ;;
+    esac
+    repo="$(basename "${root%.git}")"
+}
+
+# A fresh origin. A failed fetch does not stop the work, but it is reported.
+load_origin() {
+    echo "$repo: git fetch origin"
+    if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --prune origin; then
+        warn "warning: the fetch failed, the branches of origin can be stale"
+    fi
+    read_origin
+}
+
+# The branches of origin as the last fetch saw them. Sets: all (newest first), pattern, and two parallel
+# lists: lines (the branch) and line_ids (its version, "13_1").
+read_origin() {
+    local ref short
+    all=(); lines=(); line_ids=()
+    pattern="$(git config --get wt.linePattern 2>/dev/null || true)"
+    while IFS= read -r ref; do
+        case "$ref" in
+            origin|origin/HEAD) continue ;;
+        esac
+        all+=("$ref")
+        [ -n "$pattern" ] || continue
+        short="${ref#origin/}"
+        if [[ "$short" =~ $pattern ]]; then
+            lines+=("$ref")
+            line_ids+=("$(norm "${BASH_REMATCH[1]:-}")")
+        fi
+    done < <(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/remotes/origin)
+}
+
+is_line() {
+    [ -n "$pattern" ] && [[ "${1#origin/}" =~ $pattern ]]
+}
+
+# The branch that origin shows first (main, master): not a task either.
+is_default() {
+    [ "origin/$1" = "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" ]
+}
+
+# The version of a release line, or nothing when the ref is not a line.
+line_id_of() {
+    if is_line "$1"; then norm "${BASH_REMATCH[1]:-}"; fi
+}
+
+# The worktrees of the repository, without the bare entry and without the ones whose directory is gone.
+# Sets parallel lists: wt_paths, wt_branches (empty for a detached HEAD) and wt_locked (1 or 0).
+read_worktrees() {
+    local entry path="" branch="" skip=0 locked=0
+    wt_paths=(); wt_branches=(); wt_locked=()
+    while IFS= read -r entry || [ -n "$entry" ]; do
+        case "$entry" in
+            "")
+                if [ -n "$path" ] && [ "$skip" -eq 0 ]; then
+                    wt_paths+=("$path"); wt_branches+=("$branch"); wt_locked+=("$locked")
+                fi
+                path=""; branch=""; skip=0; locked=0
+                ;;
+            "worktree "*) path="${entry#worktree }" ;;
+            "branch "*)   branch="${entry#branch refs/heads/}" ;;
+            bare|prunable*) skip=1 ;;
+            locked*) locked=1 ;;
+        esac
+    done < <(git worktree list --porcelain; echo)
+}
+
+# find_worktree <name> - by the branch, the directory name or the path. Sets fw_path, fw_branch and
+# fw_locked; returns 1 when there is none.
+find_worktree() {
+    local i=0
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        if [ "$1" = "${wt_branches[$i]}" ] || [ "$1" = "$(basename "${wt_paths[$i]}")" ] \
+            || [ "${1%/}" = "${wt_paths[$i]}" ]; then
+            fw_path="${wt_paths[$i]}"; fw_branch="${wt_branches[$i]}"; fw_locked="${wt_locked[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# ------------------------------------------------------------------------------------ the release line
+
+# guess_line <branch> - the longest release line that the name starts with. Sets gl_line.
+guess_line() {
+    local i=0 id best="" normalized
+    gl_line=""
+    normalized="$(norm "$1")"
+    while [ "$i" -lt "${#line_ids[@]}" ]; do
+        id="${line_ids[$i]}"
+        case "$normalized" in
+            "${id}_"?*)
+                if [ "${#id}" -gt "${#best}" ]; then best="$id"; gl_line="${lines[$i]}"; fi
+                ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
+# remember_line <branch> <ref> [<commit>] - what the branch is merged to, and where it started. The
+# configuration of a branch is local, and git renames and deletes it with the branch.
+remember_line() {
+    git config "branch.$1.wtReleaseLine" "${2#origin/}"
+    [ -z "${3:-}" ] || git config "branch.$1.wtBaseCommit" "$3"
+}
+
+# line_of <branch> - sets ln_name (empty: not known), ln_ref (a ref that exists, or empty), ln_guess
+# (1: from the name of the branch) and ln_base (the commit the branch started from, or empty).
+line_of() {
+    ln_name="$(git config --get "branch.$1.wtReleaseLine" 2>/dev/null || true)"
+    ln_base="$(git config --get "branch.$1.wtBaseCommit" 2>/dev/null || true)"
+    ln_ref=""; ln_guess=0
+    if [ -z "$ln_name" ]; then
+        guess_line "$1"
+        [ -n "$gl_line" ] || return 0
+        ln_name="${gl_line#origin/}"; ln_guess=1
+    fi
+    if git show-ref --verify --quiet "refs/remotes/origin/$ln_name"; then
+        ln_ref="origin/$ln_name"
+    elif git show-ref --verify --quiet "refs/heads/$ln_name"; then
+        ln_ref="$ln_name"
+    fi
+}
+
+# task_state <path> <branch> - what git knows about the task of a worktree, without a fetch. Sets the
+# ln_* of line_of and:
+#   ts_changed  the number of changed files that are not committed
+#   ts_remote   pushed | ahead N | behind N | ahead N, behind M | gone | not on origin
+#               ("gone": the branch followed a branch of origin that is not there any more)
+#   ts_merged   merged | no commits | empty (not merged, or it can not be told)
+#   ts_local    the number of commits of the branch that no branch of origin has
+task_state() {
+    local path="$1" branch="$2" tip counts behind ahead tree
+    ts_changed="$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    ts_remote=""; ts_merged=""; ts_local=0
+    ln_name=""; ln_ref=""; ln_guess=0; ln_base=""
+    [ -n "$branch" ] || return 0
+    tip="$(git rev-parse --verify --quiet "refs/heads/$branch")" || return 0
+
+    if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+        counts="$(git rev-list --left-right --count "origin/$branch...$branch" 2>/dev/null)"
+        behind="$(printf '%s' "$counts" | awk '{print $1}')"
+        ahead="$(printf '%s' "$counts" | awk '{print $2}')"
+        [ "${ahead:-0}" = "0" ] || ts_remote="ahead $ahead"
+        if [ "${behind:-0}" != "0" ]; then
+            [ -z "$ts_remote" ] || ts_remote="$ts_remote, "
+            ts_remote="${ts_remote}behind $behind"
+        fi
+        [ -n "$ts_remote" ] || ts_remote="pushed"
+    elif [ "$(git config --get "branch.$branch.remote" 2>/dev/null)" = "origin" ] \
+        && [ -n "$(git config --get "branch.$branch.merge" 2>/dev/null)" ]; then
+        ts_remote="gone"
+    else
+        ts_remote="not on origin"
+    fi
+    ts_local="$(git rev-list --count "$tip" --not --remotes=origin 2>/dev/null)"
+    [ -n "$ts_local" ] || ts_local=0
+
+    line_of "$branch"
+    [ -n "$ln_ref" ] || return 0
+    if git merge-base --is-ancestor "$tip" "$ln_ref" 2>/dev/null; then
+        # The line has the tip. A branch that was never pushed, or that still stands where it started,
+        # is a task without commits and not a merged one.
+        if [ "$ts_remote" = "not on origin" ] || [ "$tip" = "$ln_base" ]; then
+            ts_merged="no commits"
+        else
+            ts_merged="merged"
+        fi
+    elif tree="$(git merge-tree --write-tree "$ln_ref" "$tip" 2>/dev/null | head -n 1)" \
+        && [ -n "$tree" ] && [ "$tree" = "$(git rev-parse --verify --quiet "$ln_ref^{tree}")" ]; then
+        # A squash merge or a rebase: other commits, but merging the branch would change nothing.
+        ts_merged="merged"
+    fi
+}
+
+# ---------------------------------------------------------------------------------- questions and Herdr
+
+# typed - a person typed the command in a terminal. Everything else is an agent or a script.
+typed() {
+    [ -t 0 ] && [ -t 1 ] && [ -z "${AI_AGENT:-}${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]
+}
+
+# choose <prompt> <item>... - prints the chosen item, or nothing when the choice was cancelled.
+choose() {
+    local prompt="$1" i=0 item answer
+    shift
+    if command -v fzf >/dev/null 2>&1; then
+        printf '%s\n' "$@" | fzf --prompt "$prompt> " --height=40% --reverse
+        return 0
+    fi
+    for item in "$@"; do
+        i=$((i + 1))
+        printf '%3d  %s\n' "$i" "$item" >&2
+    done
+    read -r -p "$prompt (number or name, empty to cancel): " answer || return 0
+    case "$answer" in
+        ""|*[!0-9]*) printf '%s' "$answer" ;;
+        *)
+            if [ "$answer" -ge 1 ] && [ "$answer" -le $# ]; then
+                shift $((answer - 1))
+                printf '%s' "$1"
+            else
+                printf '%s' "$answer"
+            fi
+            ;;
+    esac
+}
+
+confirm() {
+    local answer
+    read -r -p "$1 [y/N]: " answer || return 1
+    case "$answer" in
+        y|Y|yes|Yes|YES) return 0 ;;
+    esac
+    return 1
+}
+
+# Herdr is a window that shows the terminals of herdr-core, and the CLI hc of the core on the machine
+# where this script runs. What the script relies on (herdr-core 0.1.23, herdr-app 0.1.21):
+#   - a terminal with the label herdr.space=<id> is shown in the window, and an id that the window does
+#     not know becomes a new space; a terminal without the label is not shown;
+#   - without --no-parent a terminal ends with the one that started it;
+#   - only the program herdr-app can move the focus, and it is only where the window is.
+# A new terminal also gets the labels wt.path=<worktree> and wt.from=<the space of the caller>: marks
+# for other tools, such as a list of the spaces by task.
+
+in_herdr() {
+    [ -n "${HC_TERMINAL_ID:-}" ] && command -v hc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1
+}
+
+# hc_terminals <directory> - the live terminals of this machine that work in it, without the one that
+# runs this script. One on a line: address, space (or "-": not shown), what runs there.
+# The place of a terminal is the directory of its foreground program, not of its shell.
+hc_terminals() {
+    local a
+    in_herdr || return 0
+    for a in $(hc ls --json 2>/dev/null | jq -r '
+            .terminals[]? | select(.state == "live" and (.address | contains("/") | not)) | .address' 2>/dev/null); do
+        [ "$a" = "$HC_TERMINAL_ID" ] || hc get --json "$a" 2>/dev/null
+    done | jq -r --arg d "$1" '
+        ((.foreground.cwd // .cwd) // "") as $at
+        | select(.state == "live")
+        | select($at == $d or ($at | startswith($d + "/")) or ($at == "" and (.labels["wt.path"] // "") == $d))
+        | [.address, (.labels["herdr.space"] // "-"),
+           (if (.status.state // "") != "" then (.status.app // "agent")
+            else (.foreground.name // "shell") end)] | @tsv' 2>/dev/null
+}
+
+# select_space <space> <what> - gives a space the focus.
+select_space() {
+    if ! command -v herdr-app >/dev/null 2>&1; then
+        echo "terminal   select it in the window: this machine has no herdr-app and can not move the focus"
+    elif herdr-app do space.select --id "$1" >/dev/null 2>&1; then
+        echo "terminal   $2 has the focus"
+    else
+        warn "warning: herdr-app did not select $2"
+    fi
+}
+
+# new_space <directory> <label> - a shell in the directory, in a new space of the window.
+new_space() {
+    local dest="$1" label="$2" id from out address
+    id="sp$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    from="$(hc get --json "$HC_TERMINAL_ID" 2>/dev/null | jq -r '.labels["herdr.space"] // empty' 2>/dev/null)"
+    set -- --label "herdr.space=$id" --label "wt.path=$dest"
+    [ -z "$from" ] || set -- "$@" --label "wt.from=$from"
+    if ! out="$(hc run --json --bg --no-parent --keep --cwd "$dest" "$@" 2>&1)" \
+        || ! address="$(printf '%s' "$out" | jq -er '.address' 2>/dev/null)"; then
+        printf '%s\n' "$out" >&2
+        warn "warning: herdr-core did not open a space; the worktree is ready all the same"
+        return 1
+    fi
+    echo "terminal   a new space for $label: terminal $address"
+    if typed; then
+        select_space "$id" "the new space"
+    else
+        echo "           it is in the background; hc send $address 'COMMAND' starts something there"
+    fi
+}
+
+# go_here <directory> <label> - the shell of the command goes to the worktree. A script can not change
+# the directory of its shell: the function wt of fish gives a file for the answer (WT_AFTER_FILE).
+go_here() {
+    if [ -n "${WT_AFTER_FILE:-}" ] && [ -f "$WT_AFTER_FILE" ] && [ -w "$WT_AFTER_FILE" ]; then
+        printf '%s\n' "$1" >"$WT_AFTER_FILE"
+        echo "terminal   this terminal goes to $2"
+    else
+        echo "terminal   the function wt of fish is not in use here; go there with"
+        echo "  cd $1"
+    fi
+}
+
+# check_place <place> - refuses an explicit place that can not work, before anything is made.
+check_place() {
+    case "$1" in
+        here) typed || die "--here is for a command that a person types in a terminal" ;;
+        new-space) in_herdr || die "--new-space needs a terminal of Herdr, its CLI hc, and jq" ;;
+    esac
+}
+
+# default_place - the setting of a typed command. Sets dp_place.
+default_place() {
+    dp_place="$(git config --get wt.openMode 2>/dev/null || true)"
+    case "$dp_place" in
+        here|new-space|no-open) ;;
+        "") dp_place="new-space" ;;
+        *)
+            warn "warning: wt.openMode is \"$dp_place\"; it can be here, new-space or no-open"
+            dp_place="no-open"
+            ;;
+    esac
+    [ "$dp_place" != "new-space" ] || in_herdr || dp_place="here"
+}
+
+# ask_place <directory> <label> - the menu for a worktree that spaces of Herdr show already. Sets
+# ap_place: empty (no space shows it), here, new-space, space:<id> or no-open.
+ask_place() {
+    local dest="$1" label="$2" address space what seen=" " answer i=0
+    local items ids
+    items=(); ids=()
+    ap_place=""
+    while IFS="$TAB" read -r address space what; do
+        [ -n "$address" ] && [ "$space" != "-" ] || continue
+        case "$seen" in *" $space "*) continue ;; esac
+        seen="$seen$space "
+        items+=("Switch to its space ($address: $what)"); ids+=("space:$space")
+    done < <(hc_terminals "$dest")
+    [ "${#items[@]}" -gt 0 ] || return 0
+    if ! command -v herdr-app >/dev/null 2>&1; then
+        echo "terminal   $label is open in the window already; this machine can not switch to it"
+        items=(); ids=()
+    fi
+    items+=("Open here"); ids+=("here")
+    items+=("Open in a new space"); ids+=("new-space")
+    items+=("Cancel"); ids+=("no-open")
+    answer="$(choose "$label is open already" "${items[@]}")"
+    ap_place="no-open"
+    while [ "$i" -lt "${#items[@]}" ]; do
+        [ "$answer" != "${items[$i]}" ] || ap_place="${ids[$i]}"
+        i=$((i + 1))
+    done
+}
+
+# show_worktree <directory> <label> <place> - the last step of new, get and open. An empty place is
+# decided here: an agent opens nothing, a person gets the menu or the default.
+show_worktree() {
+    local dest="$1" label="$2" place="$3"
+    if [ -z "$place" ]; then
+        if ! typed; then
+            echo "terminal   not opened; --new-space opens a space of Herdr"
+            return 0
+        fi
+        case "$(pwd -P)/" in
+            "$dest"/*) echo "terminal   this terminal is in $label already; --new-space opens another"; return 0 ;;
+        esac
+        ask_place "$dest" "$label"
+        place="$ap_place"
+        if [ -z "$place" ]; then default_place; place="$dp_place"; fi
+    fi
+    case "$place" in
+        here) go_here "$dest" "$label" ;;
+        new-space) new_space "$dest" "$label" ;;
+        space:*) select_space "${place#space:}" "the space of $label" ;;
+        *) echo "terminal   not opened" ;;
+    esac
+}
+
+# The options of new, get and open. Sets place and args.
+place=""
+args=()
+read_options() {
+    local command="$1" new=""
+    shift
+    place=""; args=()
+    while [ $# -gt 0 ]; do
+        new=""
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            --here) new="here" ;;
+            --new-space) new="new-space" ;;
+            --no-open) [ "$command" != open ] || die "wt open opens: not with --no-open"; new="no-open" ;;
+            -*) die "unknown option: $1 (see wt --help)" ;;
+            *) args+=("$1") ;;
+        esac
+        if [ -n "$new" ]; then
+            [ -z "$place" ] || [ "$place" = "$new" ] || die "--$place and --$new do not go together"
+            place="$new"
+        fi
+        shift
+    done
+    check_place "$place"
+}
+
+# ---------------------------------------------------------------------------------------------- wt new
+
+# Prints the reason when the name of the new branch is not acceptable. Needs base_id and prefix_hint.
+name_problem() {
+    local name="$1" normalized other i=0
+    [ -n "$name" ] || { echo "the name is empty"; return; }
+    case "$name" in
+        */*) echo "the name must not contain \"/\": the directory gets the same name"; return ;;
+    esac
+    git check-ref-format --branch "$name" >/dev/null 2>&1 \
+        || { echo "git does not accept \"$name\" as a branch name"; return; }
+    git show-ref --verify --quiet "refs/heads/$name" \
+        && { echo "the local branch $name already exists"; return; }
+    git show-ref --verify --quiet "refs/remotes/origin/$name" \
+        && { echo "the branch $name is on origin already (wt get $name)"; return; }
+    [ -e "$wtdir/$name" ] && { echo "$wtdir/$name already exists"; return; }
+    [ -n "$base_id" ] || return
+    normalized="$(norm "$name")"
+    case "$normalized" in
+        "${base_id}_"?*) ;;
+        *) echo "the name must start with the release line: ${prefix_hint}... or ${base_id}_..."; return ;;
+    esac
+    # "13-1-1-x" from the line 13_1 would read as a task of the line 13_1_1.
+    while [ "$i" -lt "${#line_ids[@]}" ]; do
+        other="${line_ids[$i]}"
+        i=$((i + 1))
+        case "$other" in "${base_id}_"?*) ;; *) continue ;; esac
+        case "$normalized" in
+            "${other}_"*|"$other")
+                echo "the name reads as the release line $other, but the base is the line $base_id"
+                return
+                ;;
+        esac
+    done
+}
+
+# find_base <text> - sets base: a ref that exists.
+find_base() {
+    local wanted i=0
+    base=""
+    if [[ "$1" =~ ^[0-9]+([._-][0-9]+)*$ ]] && [ "${#lines[@]}" -gt 0 ]; then
+        # A version: it must name exactly one release line.
+        wanted="$(norm "$1")"
+        while [ "$i" -lt "${#lines[@]}" ]; do
+            if [ "${line_ids[$i]}" = "$wanted" ]; then
+                [ -z "$base" ] || die "the version $1 names more than one release line: $base, ${lines[$i]}"
+                base="${lines[$i]}"
+            fi
+            i=$((i + 1))
+        done
+        [ -n "$base" ] || die "no release line $1 on origin (git config wt.linePattern is $pattern)"
+    elif git rev-parse --verify --quiet "refs/remotes/origin/${1#origin/}^{commit}" >/dev/null; then
+        # origin first: a local branch with the same name can be behind.
+        base="origin/${1#origin/}"
+    elif git rev-parse --verify --quiet "$1^{commit}" >/dev/null; then
+        base="$1"
+    else
+        die "no such branch or ref: $1"
+    fi
+}
+
+# make_memory <directory> <branch> <base> <commit> - the task memory of a new task.
+make_memory() {
+    local out text
+    if ! command -v task-memory >/dev/null 2>&1; then
+        echo "memory     none: task-memory is not installed"
+        return 0
+    fi
+    text="- Branch \`$2\` from \`$3\` at \`$4\`, $(date +%Y-%m-%d)."
+    if [ -n "$ln_name" ]; then
+        text="$text \`$ln_name\` is its release line: the target of its merge request.
+- Changes of the task: \`git diff $3...HEAD\`, \`git log $3..HEAD\` after \`git fetch origin\`. Do not compare with another branch."
+    fi
+    if out="$(cd "$1" && task-memory init "$2" "$text" 2>&1)"; then
+        echo "memory     $1/TASK.local.md and .task/"
+    else
+        printf '%s\n' "$out" >&2
+        warn "warning: the task memory was not made; the worktree is ready all the same"
+    fi
+}
+
+cmd_new() {
+    local base_arg name problem dest commit
+    read_options new "$@"
+    [ "${#args[@]}" -le 2 ] || die "too many arguments (see wt --help)"
+    base_arg="${args[0]:-}"
+    name="${args[1]:-}"
+    find_repo
+    load_origin
+    [ "${#all[@]}" -gt 0 ] || die "$repo has no branches of origin"
+
+    if [ -z "$base_arg" ]; then
+        typed || die "BASE is not given and there is nobody to ask (see wt --help)"
+        base_arg="$ALL_BRANCHES"
+        [ "${#lines[@]}" -eq 0 ] || base_arg="$(choose "$repo: release line" "${lines[@]}" "$ALL_BRANCHES")"
+        [ "$base_arg" != "$ALL_BRANCHES" ] || base_arg="$(choose "$repo: base branch" "${all[@]}")"
+        [ -n "$base_arg" ] || exit 0
+    fi
+    find_base "$base_arg"
+    base_id="$(line_id_of "$base")"
+    prefix_hint=""
+    if [ -n "$base_id" ]; then
+        prefix_hint="$(printf '%s' "$base_id" | tr '_' '-')-"
+    elif [ "${#lines[@]}" -gt 0 ]; then
+        warn "note: $base is not a release line, the name is not checked against a line"
+    fi
+
+    while :; do
+        if [ -n "$name" ]; then
+            problem="$(name_problem "$name")"
+            [ -n "$problem" ] || break
+            typed || die "$problem"
+            warn "$problem"
+        elif ! typed; then
+            die "NAME is not given and there is nobody to ask (see wt --help)"
+        fi
+        read -r -e -p "Name of the branch and the worktree (${prefix_hint:+starts with $prefix_hint; }empty to cancel): " name \
+            || exit 0
+        [ -n "$name" ] || exit 0
+    done
+
+    dest="$wtdir/$name"
+    commit="$(git rev-parse --verify "$base^{commit}")"
+    echo "branch     $name"
+    echo "base       $base ($(git log -1 --format='%h %cs %s' "$base" --))"
+    echo "directory  $dest"
+    mkdir -p "$wtdir" || die "can not create $wtdir"
+    # Without an upstream: the first "git push -u origin HEAD" sets it to the branch of the task.
+    git worktree add --quiet --no-track -b "$name" "$dest" "$base" || die "git worktree add failed"
+    ln_name=""
+    if git show-ref --verify --quiet "refs/remotes/$base" || git show-ref --verify --quiet "refs/heads/$base"; then
+        remember_line "$name" "$base" "$commit"
+        ln_name="${base#origin/}"
+    fi
+    make_memory "$dest" "$name" "$base" "$(git rev-parse --short "$commit")"
+    show_worktree "$dest" "$name" "$place"
+    echo "ready: cd $dest"
+}
+
+# ---------------------------------------------------------------------------------------------- wt get
+
+# find_target <branch> - the release line of a branch that somebody else started. Sets ft_line (empty:
+# not known) and ft_how.
+find_target() {
+    guess_line "$1"
+    ft_line="$gl_line"; ft_how="by the name of the branch"
+    [ -z "$ft_line" ] || return 0
+    if [ "${#lines[@]}" -eq 0 ]; then
+        # A repository without release lines: everything goes to the default branch.
+        ft_line="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+        [ "$ft_line" != "origin/$1" ] || ft_line=""
+        ft_how="the default branch"
+    elif typed; then
+        ft_line="$(choose "release line of $1 (Esc to skip)" "${lines[@]}")"
+        is_line "$ft_line" || ft_line=""
+        ft_how="chosen"
+    fi
+}
+
+cmd_get() {
+    local name ref offer dest counts
+    read_options get "$@"
+    [ "${#args[@]}" -le 1 ] || die "too many arguments (see wt --help)"
+    name="${args[0]:-}"
+    name="${name#origin/}"
+    find_repo
+    load_origin
+    read_worktrees
+
+    if [ -z "$name" ]; then
+        typed || die "NAME is not given and there is nobody to ask (see wt --help)"
+        offer=()
+        for ref in ${all[@]+"${all[@]}"}; do
+            is_line "$ref" || find_worktree "${ref#origin/}" || offer+=("${ref#origin/}")
+        done
+        [ "${#offer[@]}" -gt 0 ] || die "every branch of origin is a release line or has a worktree (see wt list)"
+        name="$(choose "$repo: branch of origin" "${offer[@]}")"
+        [ -n "$name" ] || exit 0
+    fi
+
+    git show-ref --verify --quiet "refs/remotes/origin/$name" \
+        || die "no branch $name on origin (a new task is started with wt new)"
+    is_line "$name" && die "$name is a release line; a task is started from it with wt new"
+    case "$name" in
+        */*) die "the name $name contains \"/\": the directory must have the name of the branch" ;;
+    esac
+    find_worktree "$name" && die "$name has a worktree already: $fw_path (wt open $name)"
+    dest="$wtdir/$name"
+    [ -e "$dest" ] && die "$dest already exists"
+
+    echo "branch     $name"
+    echo "origin     origin/$name ($(git log -1 --format='%h %cs %s' "origin/$name" --))"
+    echo "directory  $dest"
+    mkdir -p "$wtdir" || die "can not create $wtdir"
+    if git show-ref --verify --quiet "refs/heads/$name"; then
+        # A local branch without a worktree is used as it is, and the difference is reported.
+        git worktree add --quiet "$dest" "$name" || die "git worktree add failed"
+        counts="$(git rev-list --left-right --count "origin/$name...$name" 2>/dev/null | tr '\t' ' ')"
+        [ "$counts" = "0 0" ] \
+            || warn "note: the local branch $name existed already and differs from origin/$name (behind and ahead: $counts)"
+    else
+        git worktree add --quiet --track -b "$name" "$dest" "origin/$name" || die "git worktree add failed"
+    fi
+    if [ -z "$(git config --get "branch.$name.wtReleaseLine" 2>/dev/null)" ]; then
+        find_target "$name"
+        if [ -n "$ft_line" ]; then
+            remember_line "$name" "$ft_line"
+            echo "line       ${ft_line#origin/} ($ft_how)"
+        else
+            echo "line       not known: git config branch.$name.wtReleaseLine BRANCH sets it"
+        fi
+    fi
+    show_worktree "$dest" "$name" "$place"
+    echo "ready: cd $dest"
+}
+
+# --------------------------------------------------------------------------------------------- wt open
+
+cmd_open() {
+    local name i=0 names label
+    read_options open "$@"
+    [ "${#args[@]}" -le 1 ] || die "too many arguments (see wt --help)"
+    name="${args[0]:-}"
+    find_repo
+    read_worktrees
+    [ "${#wt_paths[@]}" -gt 0 ] || die "$repo has no worktrees"
+    if [ -z "$name" ]; then
+        typed || die "NAME is not given and there is nobody to ask (see wt --help)"
+        names=()
+        while [ "$i" -lt "${#wt_paths[@]}" ]; do
+            names+=("${wt_branches[$i]:-$(basename "${wt_paths[$i]}")}")
+            i=$((i + 1))
+        done
+        name="$(choose "$repo: worktree" "${names[@]}")"
+        [ -n "$name" ] || exit 0
+    fi
+    find_worktree "$name" || die "$repo has no worktree $name (see wt list)"
+    label="${fw_branch:-$(basename "$fw_path")}"
+    show_worktree "$fw_path" "$label" "$place"
+    echo "directory  $fw_path"
+}
+
+# --------------------------------------------------------------------------------------------- wt list
+
+cmd_list() {
+    local here i=0 line state mark w_label=6 w_line=4 w_state=5
+    local labels lines_col states
+    case "${1:-}" in
+        -h|--help) usage; exit 0 ;;
+        "") ;;
+        *) die "wt list takes no arguments (see wt --help)" ;;
+    esac
+    find_repo
+    read_origin
+    read_worktrees
+    [ "${#wt_paths[@]}" -gt 0 ] || { echo "$repo: no worktrees"; return 0; }
+    here="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    labels=(); lines_col=(); states=()
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        task_state "${wt_paths[$i]}" "${wt_branches[$i]}"
+        labels+=("${wt_branches[$i]:-(detached)}")
+        if [ -z "${wt_branches[$i]}" ] || is_line "${wt_branches[$i]}" || is_default "${wt_branches[$i]}" \
+            || { [ -z "$ln_name" ] && [ "${wt_paths[$i]}" = "$root" ]; }; then
+            line="-"
+        else
+            line="$ln_name"
+            if [ -z "$line" ] || [ "$ln_guess" -eq 1 ]; then line="$line?"; fi
+        fi
+        lines_col+=("$line")
+        state="clean"
+        [ "$ts_changed" = "0" ] || state="$ts_changed changed"
+        [ -z "$ts_remote" ] || state="$state, $ts_remote"
+        [ -z "$ts_merged" ] || state="$state, $ts_merged"
+        states+=("$state")
+        [ "${#labels[$i]}" -le "$w_label" ] || w_label="${#labels[$i]}"
+        [ "${#line}" -le "$w_line" ] || w_line="${#line}"
+        [ "${#state}" -le "$w_state" ] || w_state="${#state}"
+        i=$((i + 1))
+    done
+    printf '  %-*s  %-*s  %-*s  %s\n' "$w_label" BRANCH "$w_line" LINE "$w_state" STATE DIRECTORY
+    i=0
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        mark=" "
+        [ "$here" != "${wt_paths[$i]}" ] || mark="*"
+        printf '%s %-*s  %-*s  %-*s  %s\n' "$mark" "$w_label" "${labels[$i]}" "$w_line" "${lines_col[$i]}" \
+            "$w_state" "${states[$i]}" "${wt_paths[$i]}"
+        i=$((i + 1))
+    done
+}
+
+# --------------------------------------------------------------------------------------------- wt done
+
+# done_check <path> <branch> <locked> - the checks of one worktree. Sets dn_block (the reason of a
+# refusal, or empty), dn_warn (the warnings, one on a line), dn_state, dn_memory (none, blank, yes, no,
+# changed) and dn_ignored (what git ignores and what goes with the directory).
+done_check() {
+    local path="$1" branch="$2" out
+    dn_block=""; dn_warn=""; dn_state=""; dn_memory="none"; dn_ignored=""
+    if [ "$(git -C "$path" rev-parse --path-format=absolute --git-dir 2>/dev/null)" = "$common" ]; then
+        dn_block="it is the main checkout of the repository, not a worktree of a task"
+        return 0
+    fi
+    if [ -z "$branch" ]; then
+        dn_block="it has a detached HEAD and no task branch (git worktree remove by hand)"
+        return 0
+    fi
+    if is_line "$branch"; then
+        dn_block="it is a release line, not a task (git worktree remove by hand)"
+        return 0
+    fi
+    if is_default "$branch"; then
+        dn_block="it is the default branch of origin, not a task (git worktree remove by hand)"
+        return 0
+    fi
+    if [ "$3" = 1 ]; then
+        dn_block="it is locked (git worktree unlock $path)"
+        return 0
+    fi
+    task_state "$path" "$branch"
+    if [ "$ts_changed" != "0" ]; then
+        dn_block="$ts_changed changed files are not committed"
+        return 0
+    fi
+
+    case "$ts_merged" in
+        merged) dn_state="merged into $ln_name" ;;
+        "no commits") dn_state="no commits of its own" ;;
+        *)
+            dn_state="not merged into ${ln_name:-a release line}"
+            case "$ts_remote" in
+                gone)
+                    dn_state="the merge is not proved"
+                    dn_warn="origin/$branch is gone and the merge is not proved: $ts_local commit(s) are only in the local branch
+"
+                    ;;
+                pushed|behind*)
+                    dn_warn="the branch is not merged; its commits stay on origin/$branch
+"
+                    ;;
+                *)
+                    dn_block="it is not merged, and $ts_local commit(s) are not on origin ($ts_remote): push the branch first"
+                    return 0
+                    ;;
+            esac
+            [ -n "$ln_ref" ] || dn_warn="${dn_warn}the release line of $branch is not known, so the merge can not be checked
+"
+            ;;
+    esac
+    case "$ts_remote" in
+        gone) dn_state="$dn_state; origin/$branch is gone" ;;
+        "not on origin") dn_state="$dn_state; never pushed" ;;
+        *) dn_state="$dn_state; origin/$branch is there ($ts_remote) and stays" ;;
+    esac
+
+    if [ -e "$path/TASK.local.md" ] || [ -e "$path/.task" ]; then
+        if ! command -v task-memory >/dev/null 2>&1; then
+            dn_block="it has task memory, and task-memory is not installed to archive it"
+            return 0
+        fi
+        if ! out="$(cd "$path" && task-memory state 2>&1)"; then
+            dn_block="its task memory can not be read: $out"
+            return 0
+        fi
+        dn_memory="$out"
+        case "$dn_memory" in
+            no) dn_warn="${dn_warn}the task memory is NOT DISTILLED: what the task found is not in the knowledge collection
+" ;;
+            changed) dn_warn="${dn_warn}the task memory was CHANGED AFTER the last /distill: the new text is not in the knowledge collection
+" ;;
+        esac
+    fi
+    # What git ignores is removed with the directory, and git does not ask about it.
+    dn_ignored="$(git -C "$path" status --porcelain --ignored 2>/dev/null | sed -n 's/^!! //p' \
+        | grep -v -x -e 'TASK.local.md' -e '.task/' | tr '\n' ' ')"
+    if [ -s "$path/CLAUDE.local.md" ]; then
+        dn_warn="${dn_warn}CLAUDE.local.md has notes that are in no archive: they are removed with the directory
+"
+    fi
+}
+
+# done_plan <path> <branch> - prints what done_check found and what will be done.
+done_plan() {
+    local line
+    echo "worktree   $1"
+    echo "branch     $2 ($(git log -1 --format='%h %cs %s' "refs/heads/$2" --))"
+    echo "state      $dn_state"
+    case "$dn_memory" in
+        none) echo "memory     none" ;;
+        blank) echo "memory     blank, there is nothing to keep" ;;
+        yes) echo "memory     distilled; it goes to the archive" ;;
+        *) echo "memory     not distilled; the archive would keep it for /distill pending" ;;
+    esac
+    [ -z "$dn_ignored" ] || echo "ignored    removed with the directory: $dn_ignored"
+    # The warnings stand apart: they are what the answer is about.
+    if [ -n "$dn_warn" ]; then
+        echo
+        while IFS= read -r line; do
+            [ -z "$line" ] || printf '%sWARNING    %s%s\n' "$c_warn" "$line" "$c_off"
+        done < <(printf '%s' "$dn_warn")
+        echo
+    fi
+}
+
+# done_remove <path> <branch> - the memory, the worktree, the branch. A step that fails ends the
+# command; the memory comes back when the worktree stays. Sets dr_memory and dr_branch.
+done_remove() {
+    local path="$1" branch="$2" out archive="" tip
+    dr_memory="no task memory"
+    if [ "$dn_memory" != none ]; then
+        out="$(cd "$path" && task-memory close "$branch" --undistilled 2>&1)" \
+            || die "the task memory was not archived, nothing was removed: $out"
+        archive="$(printf '%s\n' "$out" | sed -n 's/^archived  *//p')"
+        dr_memory="nothing to keep in the memory"
+        [ -z "$archive" ] || dr_memory="memory archived in $archive"
+    fi
+    # The current directory can be inside the worktree that is removed.
+    cd "$common" || die "can not change to $common"
+    if ! out="$(git worktree remove "$path" 2>&1)"; then
+        printf '%s\n' "$out" | sed 's/^/    /' >&2
+        if [ -n "$archive" ] && cp -Rp "$archive/TASK.local.md" "$archive/.task" "$path/"; then
+            rm -rf "${archive:?}"
+        fi
+        die "git worktree remove refused; the worktree, its memory and the branch stay"
+    fi
+    tip="$(git rev-parse --short "refs/heads/$branch")"
+    out="$(git branch -D "$branch" 2>&1)" \
+        || die "the worktree is removed, but git branch -D $branch failed: $out"
+    dr_branch="local branch deleted, it was at $tip"
+    if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+        dr_branch="$dr_branch; origin/$branch stays"
+    fi
+}
+
+cmd_done() {
+    local dry=0 yes=0 no_distill=0 name="" here path branch question address space what others=""
+    c_warn=""; c_off=""
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then c_warn=$'\033[1;31m'; c_off=$'\033[0m'; fi
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            -n|--dry-run) dry=1 ;;
+            --yes) yes=1 ;;
+            --no-distill) no_distill=1 ;;
+            -*) die "unknown option: $1 (see wt --help)" ;;
+            *) [ -z "$name" ] || die "too many arguments (see wt --help)"; name="$1" ;;
+        esac
+        shift
+    done
+    [ "$yes" -eq 0 ] || [ "$no_distill" -eq 0 ] || die "--yes and --no-distill do not go together: a person answers"
+    # An agent that could distill the memory must not close the task without it.
+    [ "$no_distill" -eq 0 ] || typed || die "--no-distill is only for a person in a terminal: run /distill instead"
+    [ "$dry" -eq 1 ] || [ "$yes" -eq 1 ] || typed \
+        || die "wt done asks before it removes, and there is nobody to ask (-n shows the plan, --yes closes a task without warnings)"
+
+    find_repo
+    here="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    load_origin
+    read_worktrees
+    if [ -z "$name" ]; then
+        [ -n "$here" ] || die "the current directory is not in a worktree: give NAME (see wt list)"
+        name="$here"
+    fi
+    find_worktree "$name" || die "$repo has no worktree $name (see wt list)"
+    path="$fw_path"; branch="$fw_branch"
+    done_check "$path" "$branch" "$fw_locked"
+    [ -z "$dn_block" ] || die "$path is not removed: $dn_block"
+    done_plan "$path" "$branch"
+
+    case "$dn_memory" in
+        no|changed)
+            if [ "$no_distill" -eq 0 ]; then
+                [ "$dry" -eq 0 ] || { echo "dry run: wt done refuses this task until its memory is distilled"; return 0; }
+                die "$path is not removed: its memory is not distilled. Run /distill in a session of the worktree, then wt done again. \
+To close it without that: wt done --no-distill $(basename "$path")"
+            fi
+            ;;
+    esac
+    if [ "$dry" -eq 1 ]; then
+        [ -z "$dn_warn" ] || echo "dry run: wt done --yes refuses this task because of the warning"
+        echo "dry run: nothing was removed"
+        return 0
+    fi
+    if [ "$yes" -eq 1 ]; then
+        [ -z "$dn_warn" ] || die "$path is not removed: --yes closes only a task without a warning. A person runs wt done $(basename "$path")"
+    else
+        question="Remove the worktree and the local branch $branch?"
+        [ -z "$dn_warn" ] || question="Remove the worktree and the local branch $branch all the same?"
+        confirm "$question" || { echo "kept: $path"; return 0; }
+    fi
+
+    while IFS="$TAB" read -r address space what; do
+        [ -z "$address" ] || others="$others${others:+, }$address ($what)"
+    done < <(hc_terminals "$path")
+    done_remove "$path" "$branch"
+    echo
+    echo "$branch is closed:"
+    echo "  ✓ $dr_memory"
+    echo "  ✓ worktree removed"
+    echo "  ✓ $dr_branch"
+    echo
+    case "$dn_memory" in
+        no|changed) echo "The memory is not distilled yet: /distill pending does it later." ;;
+    esac
+    if [ "$here" = "$path" ]; then
+        # The directory of the shell is gone; with the fish function it goes to the repository.
+        [ ! -f "${WT_AFTER_FILE:-}" ] || printf '%s\n' "$root" >"$WT_AFTER_FILE"
+        echo "You can close this terminal now."
+        [ -z "$others" ] || echo "Other terminals of the task that you can close: $others"
+    elif [ -n "$others" ]; then
+        echo "You can close the terminals of the task now: $others"
+    fi
+}
+
+# ------------------------------------------------------------------------------------------------ main
+
+case "${1:-}" in
+    new)       shift; cmd_new "$@" ;;
+    get)       shift; cmd_get "$@" ;;
+    open)      shift; cmd_open "$@" ;;
+    list|ls)   shift; cmd_list "$@" ;;
+    done)      shift; cmd_done "$@" ;;
+    -h|--help|help) usage ;;
+    "")        usage_short >&2; exit 1 ;;
+    *)         die "unknown command: $1 (see wt --help)" ;;
+esac

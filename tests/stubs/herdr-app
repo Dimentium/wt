@@ -1,0 +1,3 @@
+#!/bin/bash
+# A stand-in for the program herdr-app: every call is in log.
+echo "herdr-app $*" >>"$HC_STUB/log"
