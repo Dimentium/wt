@@ -27,7 +27,7 @@ completions of fish. The function lets `wt` change the directory of the shell; w
 
 Needs Bash 3.2 or later and Git 2.31, 2.38 to see a squash merge. Everything else is
 optional: `fzf` for the choices, `hc` of herdr-core with `jq` for the spaces of Herdr, and
-`task-memory` of lorebook-keeper for the memory of a task.
+`task-memory` of lorebookworm for the memory of a task.
 
 ## Settings
 

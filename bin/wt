@@ -14,7 +14,7 @@
 #
 # Works with bash 3.2 (macOS) and on Linux. Needs git 2.31 or later, 2.38 to see a squash merge.
 # Not required: fzf (the choices), hc of herdr-core with jq (the spaces of Herdr), and task-memory of
-# lorebook-keeper (the memory of a task).
+# lorebookworm (the memory of a task).
 
 set -u
 
