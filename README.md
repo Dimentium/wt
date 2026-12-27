@@ -78,3 +78,7 @@ say which ones can be closed.
 ```sh
 tests/run.sh   # throwaway repositories, a home of their own, stand-ins for Herdr
 ```
+
+## License
+
+[MIT](LICENSE)
