@@ -363,6 +363,65 @@ for layout in normal bare; do
     rm -rf "$HOME/knowledge"
 done
 
+# ---- a repository without a remote
+for layout in local local-bare; do
+    clone="$work/$layout/project"
+    if [ "$layout" = local ]; then
+        main_tree="$clone"; trees="$clone.worktrees"
+        git init -q "$clone"
+        cd "$clone" || exit 1
+        refused "no commits" "has no commits yet" wt new main early
+    else
+        main_tree="$clone/main"; trees="$clone"
+        git init -q --bare "$clone/.bare"
+        git -C "$clone/.bare" worktree add -q --orphan -b main "$main_tree" 2>/dev/null \
+            || { echo "skipped $layout: git worktree add has no --orphan"; continue; }
+        cd "$main_tree" || exit 1
+    fi
+    commit_in "$main_tree" first
+    out="$(wt new main fix 2>&1)" || bad "wt new: $out"
+    t="$trees/fix"
+    hasnt "nothing is fetched" "$out" "fatal"
+    has "it is said" "$out" "no origin, the local branches are used"
+    is "the line is the local branch" "$(branch_config fix wtReleaseLine)" main
+    has "the note names it" "$(cat "$t/TASK.local.md")" 'the target of its merge.'
+    hasnt "the note needs no fetch" "$(cat "$t/TASK.local.md")" "git fetch"
+    out="$(wt list)"
+    has "a task without commits" "$out" "clean, no commits"
+    hasnt "nothing about origin" "$out" "origin"
+    has "the main branch is no task" "$(row main)" " main - clean"
+    refused "get" "has no origin to get a branch from" wt get fix
+
+    commit_in "$t" work
+    refused "commits that are nowhere else" "not merged into main, and 1 commit(s) are only here" wt done --yes fix
+    git -C "$main_tree" merge -q --squash fix >/dev/null 2>&1
+    tick
+    git -C "$main_tree" commit -q -m "Land fix"
+    commit_in "$main_tree" after
+    has "a squash merge" "$(wt list)" "clean, merged"
+    out="$(wt done --yes fix 2>&1)" || bad "wt done: $out"
+    has "its state" "$out" "state      merged into main"
+    hasnt "no word about origin" "$out" "origin/"
+    gone "the worktree" "$t"
+    if exists fix; then bad "the branch is there"; else good; fi
+
+    out="$(typed 'base branch (number' 1 'Name of the branch' second -- wt new --no-open)" || bad "a typed new: $out"
+    commit_in "$trees/second" more
+    git -C "$main_tree" merge -q --ff-only second
+    has "a fast-forward is a merge" "$(wt done -n second 2>&1)" "merged into main"
+    git worktree add -q -b by-hand "$trees/by-hand" main
+    commit_in "$trees/by-hand" other
+    refused "a branch that wt did not make" "git config branch.by-hand.wtReleaseLine" wt done --yes by-hand
+    git branch rel_13_1_main
+    wt new 13-1 13-1-local >/dev/null 2>&1 || bad "a local release line"
+    is "a local release line" "$(branch_config 13-1-local wtReleaseLine)" rel_13_1_main
+    refused "the main branch" "it is the" wt done --yes main
+    if command -v fish >/dev/null; then
+        has "local branches are offered" "$(complete_wt 'wt new ')" "rel_13_1_main"
+    fi
+    rm -rf "$HOME/knowledge"
+done
+
 layout="-"
 cd "$work" || exit 1
 refused "outside of a repository" "not inside a git repository" wt list

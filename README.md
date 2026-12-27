@@ -47,6 +47,12 @@ the branch starts with the version of its line, so everybody sees where it belon
 and `wt done` compare a task with its own line and not with the default branch, also after a
 squash merge.
 
+## Without a remote
+
+In a repository without `origin` the local branches take its place. `wt new` starts from one of
+them. `wt done` checks the merge into that branch and refuses a task that is not merged, because
+its commits are nowhere else. `wt get` has nothing to do there.
+
 ## Task memory
 
 `wt new` makes `TASK.local.md` and `.task/` in the worktree and names the release line there.

@@ -103,6 +103,9 @@ Settings (git config, --global or for one repository):
                   version, such as '^release_([0-9]+(_[0-9]+)*)$'. Without it there are none
   wt.openMode     here, new-space or no-open
 
+Without a remote named origin the local branches take its place: new starts from one of them, done
+checks the merge into it, and get has nothing to do.
+
 Where a worktree goes:  <dir>/.bare (bare layout)   <dir>/<NAME>
                         <repo>/.git (normal clone)  <repo>.worktrees/<NAME>
 EOF
@@ -116,7 +119,8 @@ norm() {
 }
 
 # The common git directory is the same from the main checkout, from a worktree and from the bare
-# directory. Sets: common, root, wtdir, repo.
+# directory. Sets: common, root, wtdir, repo and no_origin (1: there is no remote origin, the local
+# branches take its place).
 find_repo() {
     common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
         || die "$PWD is not inside a git repository"
@@ -126,10 +130,17 @@ find_repo() {
         *)     root="$common"; wtdir="${common%.git}.worktrees" ;;
     esac
     repo="$(basename "${root%.git}")"
+    no_origin=0
+    git remote get-url origin >/dev/null 2>&1 || no_origin=1
 }
 
 # A fresh origin. A failed fetch does not stop the work, but it is reported.
 load_origin() {
+    if [ "$no_origin" = 1 ]; then
+        echo "$repo: no origin, the local branches are used"
+        read_origin
+        return
+    fi
     echo "$repo: git fetch origin"
     if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --prune origin; then
         warn "warning: the fetch failed, the branches of origin can be stale"
@@ -137,15 +148,16 @@ load_origin() {
     read_origin
 }
 
-# The branches of origin as the last fetch saw them. Sets: all (newest first), pattern, and two parallel
-# lists: lines (the branch) and line_ids (its version, "13_1").
+# The branches of origin as the last fetch saw them, or the local ones. Sets: all (newest first), pattern,
+# and two parallel lists: lines (the branch) and line_ids (its version, "13_1").
 read_origin() {
-    local ref short
+    local ref short from=refs/remotes/origin
+    [ "$no_origin" = 0 ] || from=refs/heads
     all=(); lines=(); line_ids=()
     pattern="$(git config --get wt.linePattern 2>/dev/null || true)"
     while IFS= read -r ref; do
         case "$ref" in
-            origin|origin/HEAD) continue ;;
+            origin/HEAD) continue ;;
         esac
         all+=("$ref")
         [ -n "$pattern" ] || continue
@@ -154,15 +166,20 @@ read_origin() {
             lines+=("$ref")
             line_ids+=("$(norm "${BASH_REMATCH[1]:-}")")
         fi
-    done < <(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/remotes/origin)
+    done < <(git for-each-ref --sort=-committerdate --format='%(refname:lstrip=2)' "$from")
 }
 
 is_line() {
     [ -n "$pattern" ] && [[ "${1#origin/}" =~ $pattern ]]
 }
 
-# The branch that origin shows first (main, master): not a task either.
+# The branch that origin shows first (main, master): not a task either. Without origin the one of the
+# main checkout or of the bare directory.
 is_default() {
+    if [ "$no_origin" = 1 ]; then
+        [ "$1" = "$(git --git-dir="$common" symbolic-ref --quiet --short HEAD 2>/dev/null)" ]
+        return
+    fi
     [ "origin/$1" = "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" ]
 }
 
@@ -253,10 +270,11 @@ line_of() {
 # task_state <path> <branch> - what git knows about the task of a worktree, without a fetch. Sets the
 # ln_* of line_of and:
 #   ts_changed  the number of changed files that are not committed
-#   ts_remote   pushed | ahead N | behind N | ahead N, behind M | gone | not on origin
+#   ts_remote   pushed | ahead N | behind N | ahead N, behind M | gone | not on origin | no origin
 #               ("gone": the branch followed a branch of origin that is not there any more)
 #   ts_merged   merged | no commits | empty (not merged, or it can not be told)
-#   ts_local    the number of commits of the branch that no branch of origin has
+#   ts_local    the number of commits of the branch that no branch of origin has; without origin
+#               those that its release line does not have
 task_state() {
     local path="$1" branch="$2" tip counts behind ahead tree
     ts_changed="$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
@@ -265,7 +283,9 @@ task_state() {
     [ -n "$branch" ] || return 0
     tip="$(git rev-parse --verify --quiet "refs/heads/$branch")" || return 0
 
-    if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    if [ "$no_origin" = 1 ]; then
+        ts_remote="no origin"
+    elif git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
         counts="$(git rev-list --left-right --count "origin/$branch...$branch" 2>/dev/null)"
         behind="$(printf '%s' "$counts" | awk '{print $1}')"
         ahead="$(printf '%s' "$counts" | awk '{print $2}')"
@@ -286,10 +306,11 @@ task_state() {
 
     line_of "$branch"
     [ -n "$ln_ref" ] || return 0
+    [ "$no_origin" = 0 ] || ts_local="$(git rev-list --count "$tip" --not "$ln_ref")"
     if git merge-base --is-ancestor "$tip" "$ln_ref" 2>/dev/null; then
         # The line has the tip. A branch that was never pushed, or that still stands where it started,
-        # is a task without commits and not a merged one.
-        if [ "$ts_remote" = "not on origin" ] || [ "$tip" = "$ln_base" ]; then
+        # is a task without commits and not a merged one. Without origin only the start can tell.
+        if [ "$ts_remote" = "not on origin" ] || [ "$tip" = "${ln_base:-$tip}" ]; then
             ts_merged="no commits"
         else
             ts_merged="merged"
@@ -569,7 +590,7 @@ find_base() {
             fi
             i=$((i + 1))
         done
-        [ -n "$base" ] || die "no release line $1 on origin (git config wt.linePattern is $pattern)"
+        [ -n "$base" ] || die "no release line $1 among the branches (git config wt.linePattern is $pattern)"
     elif git rev-parse --verify --quiet "refs/remotes/origin/${1#origin/}^{commit}" >/dev/null; then
         # origin first: a local branch with the same name can be behind.
         base="origin/${1#origin/}"
@@ -582,15 +603,19 @@ find_base() {
 
 # make_memory <directory> <branch> <base> <commit> - the task memory of a new task.
 make_memory() {
-    local out text
+    local out text target fresh
     if ! command -v task-memory >/dev/null 2>&1; then
         echo "memory     none: task-memory is not installed"
         return 0
     fi
     text="- Branch \`$2\` from \`$3\` at \`$4\`, $(date +%Y-%m-%d)."
     if [ -n "$ln_name" ]; then
-        text="$text \`$ln_name\` is its release line: the target of its merge request.
-- Changes of the task: \`git diff $3...HEAD\`, \`git log $3..HEAD\` after \`git fetch origin\`. Do not compare with another branch."
+        case "$3" in
+            origin/*) target="merge request"; fresh=" after \`git fetch origin\`" ;;
+            *) target="merge"; fresh="" ;;
+        esac
+        text="$text \`$ln_name\` is its release line: the target of its $target.
+- Changes of the task: \`git diff $3...HEAD\`, \`git log $3..HEAD\`$fresh. Do not compare with another branch."
     fi
     if out="$(cd "$1" && task-memory init "$2" "$text" 2>&1)"; then
         echo "memory     $1/TASK.local.md and .task/"
@@ -608,7 +633,10 @@ cmd_new() {
     name="${args[1]:-}"
     find_repo
     load_origin
-    [ "${#all[@]}" -gt 0 ] || die "$repo has no branches of origin"
+    if [ "${#all[@]}" -eq 0 ]; then
+        [ "$no_origin" = 0 ] || die "$repo has no commits yet"
+        die "$repo has no branches of origin"
+    fi
 
     if [ -z "$base_arg" ]; then
         typed || die "BASE is not given and there is nobody to ask (see wt --help)"
@@ -685,6 +713,7 @@ cmd_get() {
     name="${args[0]:-}"
     name="${name#origin/}"
     find_repo
+    [ "$no_origin" = 0 ] || die "$repo has no origin to get a branch from (for a local branch: git worktree add $wtdir/${name:-NAME} ${name:-NAME})"
     load_origin
     read_worktrees
 
@@ -790,7 +819,7 @@ cmd_list() {
         lines_col+=("$line")
         state="clean"
         [ "$ts_changed" = "0" ] || state="$ts_changed changed"
-        [ -z "$ts_remote" ] || state="$state, $ts_remote"
+        [ -z "$ts_remote" ] || [ "$no_origin" = 1 ] || state="$state, $ts_remote"
         [ -z "$ts_merged" ] || state="$state, $ts_merged"
         states+=("$state")
         [ "${#labels[$i]}" -le "$w_label" ] || w_label="${#labels[$i]}"
@@ -830,7 +859,7 @@ done_check() {
         return 0
     fi
     if is_default "$branch"; then
-        dn_block="it is the default branch of origin, not a task (git worktree remove by hand)"
+        dn_block="it is the default branch, not a task (git worktree remove by hand)"
         return 0
     fi
     if [ "$3" = 1 ]; then
@@ -858,6 +887,14 @@ done_check() {
                     dn_warn="the branch is not merged; its commits stay on origin/$branch
 "
                     ;;
+                "no origin")
+                    if [ -n "$ln_ref" ]; then
+                        dn_block="it is not merged into $ln_name, and $ts_local commit(s) are only here: merge the branch first"
+                    else
+                        dn_block="the branch that it is merged into is not known: git config branch.$branch.wtReleaseLine BRANCH sets it"
+                    fi
+                    return 0
+                    ;;
                 *)
                     dn_block="it is not merged, and $ts_local commit(s) are not on origin ($ts_remote): push the branch first"
                     return 0
@@ -868,6 +905,7 @@ done_check() {
             ;;
     esac
     case "$ts_remote" in
+        "no origin") ;;
         gone) dn_state="$dn_state; origin/$branch is gone" ;;
         "not on origin") dn_state="$dn_state; never pushed" ;;
         *) dn_state="$dn_state; origin/$branch is there ($ts_remote) and stays" ;;
