@@ -43,6 +43,7 @@ usage: wt COMMAND [OPTIONS] [ARGUMENTS]
   get [NAME]          make a worktree for a branch that is already on origin
   open [NAME]         open a worktree in this terminal or in a space of Herdr
   list, ls            show the worktrees of the repository
+  convert [-n]        convert a normal clone to the .bare layout
   done [NAME]         close a finished task: remove the worktree and the local branch
 
 What is not given is asked. wt --help has the options and the settings.
@@ -55,6 +56,7 @@ usage: wt new  [--here | --new-space | --no-open] [BASE] [NAME]
        wt get  [--here | --new-space | --no-open] [NAME]
        wt open [--here | --new-space] [NAME]
        wt list | wt ls
+       wt convert [-n]
        wt done [-n] [--yes | --no-distill] [NAME]
 
 wt new   creates the branch NAME from BASE in a new worktree and makes its task memory.
@@ -87,6 +89,11 @@ wt list  shows the branch, its release line, the state and the directory. A line
          from the name of the branch, "?" alone is not known. The state is the number of changed
          files, the relation to the branch on origin as the last fetch saw it ("gone": deleted
          there), and "merged" when the release line has the changes, also after a squash merge.
+
+wt convert  run at the root of a normal clone. Move the checkout and its sibling worktrees
+  into the .bare layout. Stop writers first. After confirmation, save a full backup next to
+  the repository. Keep it until you have checked the result.
+  -n, --dry-run   check and show the moves without writing anything
 
 wt done  closes a finished task. It fetches origin, shows what it found and asks.
   NAME            the branch or the directory name. Not given: the current worktree
@@ -1070,6 +1077,99 @@ To close it without that: wt done --no-distill $(basename "$path")"
     fi
 }
 
+# ------------------------------------------------------------------------------------------ wt convert
+
+# Keep the root directory itself: the caller's shell stays there. Never check out files over
+# the user's files. The old index belongs to the new linked checkout, not the bare repository.
+convert_layout() (
+    set -e
+    local backup stage item admin path
+    backup="$(mktemp -d "$root.backup.XXXXXX")"
+    echo "Backup: $backup"
+    cp -Rp "$root" "$backup/checkout"
+    mkdir "$backup/worktrees"
+    for path in "${paths[@]:1}"; do
+        cp -Rp "$path" "$backup/worktrees/"
+    done
+
+    trap 'warn "Conversion interrupted. Original files: $backup (checkout and worktrees)."' ERR
+    stage="$(mktemp -d "$root/.convert.XXXXXX")"
+    shopt -s dotglob nullglob
+    for item in "$root"/*; do
+        [ "$item" = "$stage" ] || [ "$item" = "$common" ] || mv "$item" "$stage/"
+    done
+    mv .git .bare
+    git --git-dir=.bare config core.bare true
+    printf 'gitdir: ./.bare\n' >.git
+    git worktree repair
+    git worktree add -q --no-checkout "$root/$branch" "$branch"
+    admin="$(git -C "$root/$branch" rev-parse --absolute-git-dir)"
+    if [ -f .bare/index ]; then mv .bare/index "$admin/index"; fi
+    for item in "$stage"/*; do mv "$item" "$root/$branch/"; done
+    rmdir "$stage"
+    for path in "${paths[@]:1}"; do
+        git worktree move "$path" "$root/${path##*/}"
+    done
+    git worktree list
+)
+
+cmd_convert() {
+    local dry=0 branch record path name existing listing state
+    local -a paths names
+    case "$#:${1:-}" in
+        0:) ;;
+        1:-n|1:--dry-run) dry=1 ;;
+        *) die 'usage: wt convert [-n | --dry-run]' ;;
+    esac
+    find_repo
+    [ "$common" = "$root/.git" ] && [ -d .git ] && [ ! -L .git ] && [ "$(pwd -P)" = "$root" ] \
+        && [ "$(git rev-parse --is-bare-repository)" = false ] || die 'run at the root of a normal clone'
+    [ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_COMMON_DIR:-}" ] || die 'unset Git directory and index overrides'
+    if git config --get-regexp '^(core\.worktree|extensions\.worktreeconfig|core\.splitindex)$' >/dev/null; then
+        die 'custom worktree or index configuration is not supported'
+    fi
+    branch="$(git symbolic-ref -q HEAD)" || die 'detached HEAD in the main checkout'
+    branch=${branch#refs/heads/}
+    git rev-parse --verify -q HEAD >/dev/null || die 'the main checkout has no commits'
+    case "$branch" in */*|.[bB][aA][rR][eE]|.[gG][iI][tT]) die "cannot use $branch as a directory name" ;; esac
+    for state in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer BISECT_START index.lock modules; do
+        [ ! -e ".git/$state" ] || die "cannot convert with .git/$state present"
+    done
+    [ -z "$(git rev-parse --shared-index-path)" ] || die 'split index is not supported'
+    listing="$(git worktree list --porcelain)" || die 'cannot list worktrees'
+    paths=("$root")
+    names=(.bare .git "$branch")
+    path=$root
+    echo "Convert $root to the .bare layout:"
+    echo "  .git/ -> .bare/"
+    echo "  main checkout -> $branch/"
+    while IFS= read -r record; do
+        case "$record" in
+            locked*|prunable*) die "$path: $record" ;;
+            worktree\ *)
+                path=${record#worktree }
+                [ -d "$path" ] && [ ! -L "$path" ] || die "missing or unsupported worktree: $path"
+                [ ! -e "$path/.gitmodules" ] || die "submodules are not supported: $path"
+                [ "$path" != "$root" ] || continue
+                [ "${path%/*}" = "$wtdir" ] || die "expected a worktree under $wtdir: $path"
+                name=${path##*/}
+                [ "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)" = "$common" ] \
+                    || die "broken worktree link: $path"
+                # Reject case-only collisions on macOS too.
+                for existing in "${names[@]}"; do
+                    (shopt -s nocasematch; [[ "$existing" = "$name" ]]) && die "duplicate destination: $name"
+                done
+                names+=("$name")
+                paths+=("$path")
+                echo "  $path -> $name/" ;;
+        esac
+    done <<<"$listing"
+    [ "$dry" = 0 ] || return 0
+    typed || die 'conversion requires confirmation in a terminal; use --dry-run to preview'
+    confirm 'Stop all writers before continuing. Back up and convert?' || return 1
+    convert_layout
+}
+
 # ------------------------------------------------------------------------------------------------ main
 
 case "${1:-}" in
@@ -1078,6 +1178,7 @@ case "${1:-}" in
     open)      shift; cmd_open "$@" ;;
     list|ls)   shift; cmd_list "$@" ;;
     done)      shift; cmd_done "$@" ;;
+    convert)   shift; cmd_convert "$@" ;;
     -h|--help|help) usage ;;
     "")        usage_short >&2; exit 1 ;;
     *)         die "unknown command: $1 (see wt --help)" ;;

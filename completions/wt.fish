@@ -20,6 +20,8 @@ complete -c wt -n __fish_use_subcommand -a new -d 'Start a task in a new worktre
 complete -c wt -n __fish_use_subcommand -a get -d 'Make a worktree for a branch of origin'
 complete -c wt -n __fish_use_subcommand -a open -d 'Open a worktree'
 complete -c wt -n __fish_use_subcommand -a list -d 'Show the worktrees'
+complete -c wt -n __fish_use_subcommand -a convert -d 'Convert a normal clone to the .bare layout'
+complete -c wt -n '__fish_seen_subcommand_from convert' -s n -l dry-run -d 'Preview the conversion'
 complete -c wt -n __fish_use_subcommand -a done -d 'Close a finished task'
 complete -c wt -s h -l help -d 'Show the full description'
 

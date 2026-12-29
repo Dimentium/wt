@@ -355,7 +355,7 @@ for layout in normal bare; do
         out="$(typed -- fish --no-config -c "source $repo/functions/wt.fish; wt open nothing; echo \"code \$status in \$PWD\"")"
         has "the function keeps the code" "$out" "code 1 in $main_tree"
         complete_wt() { fish --no-config -c "source $repo/completions/wt.fish; complete -C '$1'" | cut -f 1 | tr '\n' ' '; }
-        is "commands" "$(complete_wt 'wt ')" "done get list new open "
+        is "commands" "$(complete_wt 'wt ')" "convert done get list new open "
         has "branches of origin" "$(complete_wt 'wt new ')" "rel_13_1_main"
         has "worktrees" "$(complete_wt 'wt done 13-1-a')" "13-1-agent"
         has "options" "$(complete_wt 'wt done --')" "--no-distill"
@@ -421,6 +421,54 @@ for layout in local local-bare; do
     fi
     rm -rf "$HOME/knowledge"
 done
+
+layout=convert
+clone="$work/normal clone"
+git init -q "$clone"
+cd "$clone" || exit 1
+commit_in . first
+git worktree add -q -b fix "$clone.worktrees/fix"
+git config branch.fix.wtReleaseLine main
+echo local >>first
+git stash -q
+stash=$(git rev-parse refs/stash)
+echo staged >>first
+git add first
+echo unstaged >>first
+echo ignored >.gitignore
+touch ignored .hidden "$clone.worktrees/fix/TASK.local.md"
+echo changed >>"$clone.worktrees/fix/first"
+before="$(git status --porcelain --ignored)"
+git worktree lock "$clone.worktrees/fix"
+refused locked locked wt convert -n
+git worktree unlock "$clone.worktrees/fix"
+has preview "$(wt convert --dry-run)" 'main checkout -> main/'
+refused confirmation 'requires confirmation' wt convert
+there original .git/index
+gone preview .bare
+out="$(typed 'Back up and convert?' y -- wt convert 2>&1)" || bad "convert: $out"
+there backup "$clone".backup.*/checkout/.git/index
+there 'backup of fix' "$clone".backup.*/worktrees/fix/TASK.local.md
+is bare "$(git rev-parse --is-bare-repository)" true
+is index "$(git -C main status --porcelain --ignored)" "$before"
+is stash "$(git rev-parse --verify -q refs/stash)" "$stash"
+is config "$(branch_config fix wtReleaseLine)" main
+there memory fix/TASK.local.md
+has linked "$(git -C fix diff)" '+changed'
+has list "$(wt list)" fix
+refused repeat 'normal clone' wt convert -n
+out="$(wt new main fresh --no-open 2>&1)" || bad "new after conversion: $out"
+there 'new layout' fresh/.git
+
+git init -q "$work/single"
+cd "$work/single" || exit 1
+commit_in . main
+git worktree add -q -b other "$work/single.worktrees/main"
+refused collision 'duplicate destination' wt convert -n
+git worktree remove "$work/single.worktrees/main"
+out="$(typed 'Back up and convert?' y -- wt convert 2>&1)" || bad "single checkout: $out"
+there 'file named after branch' main/main
+is 'clean checkout' "$(git -C main status --porcelain)" ''
 
 layout="-"
 cd "$work" || exit 1

@@ -29,6 +29,26 @@ Needs Bash 3.2 or later and Git 2.31, 2.38 to see a squash merge. Everything els
 optional: `fzf` for the choices, `hc` of herdr-core with `jq` for the spaces of Herdr, and
 `task-memory` of lorebookworm for the memory of a task.
 
+## Convert a normal clone
+
+At the root of the main checkout, stop editors, builds and other writers in all worktrees.
+Run `wt convert --dry-run` to check the paths, then `wt convert` to confirm in a terminal.
+
+For a checkout on `main`, `project/.git/` becomes `project/.bare/`, and the checkout moves
+into `project/main/`. A `.git` file points to `.bare`. Each `project.worktrees/NAME` moves
+to `project/NAME`. Reopen terminals and editors at the new paths. Check `wt list` and
+`git status` in each worktree. Update any tools that use absolute paths.
+
+The command keeps the index, local changes, untracked and ignored files. Before moving files,
+it copies the checkout and all linked worktrees to `project.backup.XXXXXX` next to the clone.
+Allow space for a full copy. Keep it until you verify the result. It is a file backup, not
+an independent clone: Git pointers still refer to the original paths. If conversion stops
+after the backup, set the partial directories aside and restore `checkout` and the contents
+of `worktrees` to their original paths before using Git again.
+
+Use a normal checkout on a branch without `/`. Finish any merge or rebase first. Locked,
+missing or non-sibling worktrees, submodules and custom worktree configuration are not supported.
+
 ## Settings
 
 | `git config` | Meaning |
