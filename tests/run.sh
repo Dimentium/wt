@@ -443,10 +443,13 @@ git worktree lock "$clone.worktrees/fix"
 refused locked locked wt convert -n
 git worktree unlock "$clone.worktrees/fix"
 has preview "$(wt convert --dry-run)" 'main checkout -> main/'
-refused confirmation 'requires confirmation' wt convert
+is 'default preview' "$(typed -- wt convert)" "$(wt convert --dry-run)"
+has 'apply hint' "$(wt convert)" 'wt convert --apply'
+refused 'conflicting options' 'usage:' wt convert --dry-run --apply
+refused confirmation 'requires confirmation' wt convert --apply
 there original .git/index
 gone preview .bare
-out="$(typed 'Back up and convert?' y -- wt convert 2>&1)" || bad "convert: $out"
+out="$(typed 'Back up and convert?' y -- wt convert --apply 2>&1)" || bad "convert: $out"
 there backup "$clone".backup.*/checkout/.git/index
 there 'backup of fix' "$clone".backup.*/worktrees/fix/TASK.local.md
 is bare "$(git rev-parse --is-bare-repository)" true
@@ -463,10 +466,17 @@ there 'new layout' fresh/.git
 git init -q "$work/single"
 cd "$work/single" || exit 1
 commit_in . main
+git rev-parse HEAD >.git/REBASE_HEAD
+for state in rebase-merge rebase-apply; do
+    mkdir ".git/$state"
+    refused "active $state" ".git/$state" wt convert -n
+    rmdir ".git/$state"
+done
+has 'leftover REBASE_HEAD' "$(wt convert -n)" 'main checkout -> main/'
 git worktree add -q -b other "$work/single.worktrees/main"
 refused collision 'duplicate destination' wt convert -n
 git worktree remove "$work/single.worktrees/main"
-out="$(typed 'Back up and convert?' y -- wt convert 2>&1)" || bad "single checkout: $out"
+out="$(typed 'Back up and convert?' y -- wt convert --apply 2>&1)" || bad "single checkout: $out"
 there 'file named after branch' main/main
 is 'clean checkout' "$(git -C main status --porcelain)" ''
 

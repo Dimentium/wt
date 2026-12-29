@@ -31,8 +31,9 @@ optional: `fzf` for the choices, `hc` of herdr-core with `jq` for the spaces of 
 
 ## Convert a normal clone
 
-At the root of the main checkout, stop editors, builds and other writers in all worktrees.
-Run `wt convert --dry-run` to check the paths, then `wt convert` to confirm in a terminal.
+At the root of the main checkout, run `wt convert` to check the paths without changing files.
+This is the default (`-n` or `--dry-run`). Stop editors, builds and other writers in all worktrees.
+Then run `wt convert --apply` and confirm in a terminal.
 
 For a checkout on `main`, `project/.git/` becomes `project/.bare/`, and the checkout moves
 into `project/main/`. A `.git` file points to `.bare`. Each `project.worktrees/NAME` moves

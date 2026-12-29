@@ -43,7 +43,7 @@ usage: wt COMMAND [OPTIONS] [ARGUMENTS]
   get [NAME]          make a worktree for a branch that is already on origin
   open [NAME]         open a worktree in this terminal or in a space of Herdr
   list, ls            show the worktrees of the repository
-  convert [-n]        convert a normal clone to the .bare layout
+  convert [--apply]   preview or apply conversion to the .bare layout
   done [NAME]         close a finished task: remove the worktree and the local branch
 
 What is not given is asked. wt --help has the options and the settings.
@@ -56,7 +56,7 @@ usage: wt new  [--here | --new-space | --no-open] [BASE] [NAME]
        wt get  [--here | --new-space | --no-open] [NAME]
        wt open [--here | --new-space] [NAME]
        wt list | wt ls
-       wt convert [-n]
+       wt convert [-n | --apply]
        wt done [-n] [--yes | --no-distill] [NAME]
 
 wt new   creates the branch NAME from BASE in a new worktree and makes its task memory.
@@ -93,7 +93,8 @@ wt list  shows the branch, its release line, the state and the directory. A line
 wt convert  run at the root of a normal clone. Move the checkout and its sibling worktrees
   into the .bare layout. Stop writers first. After confirmation, save a full backup next to
   the repository. Keep it until you have checked the result.
-  -n, --dry-run   check and show the moves without writing anything
+  -n, --dry-run   check and show the moves without writing anything (default)
+  --apply         ask for confirmation, then back up and convert
 
 wt done  closes a finished task. It fetches origin, shows what it found and asks.
   NAME            the branch or the directory name. Not given: the current worktree
@@ -1114,12 +1115,12 @@ convert_layout() (
 )
 
 cmd_convert() {
-    local dry=0 branch record path name existing listing state
+    local apply=0 branch record path name existing listing state
     local -a paths names
     case "$#:${1:-}" in
-        0:) ;;
-        1:-n|1:--dry-run) dry=1 ;;
-        *) die 'usage: wt convert [-n | --dry-run]' ;;
+        0:|1:-n|1:--dry-run) ;;
+        1:--apply) apply=1 ;;
+        *) die 'usage: wt convert [-n | --dry-run | --apply]' ;;
     esac
     find_repo
     [ "$common" = "$root/.git" ] && [ -d .git ] && [ ! -L .git ] && [ "$(pwd -P)" = "$root" ] \
@@ -1132,7 +1133,8 @@ cmd_convert() {
     branch=${branch#refs/heads/}
     git rev-parse --verify -q HEAD >/dev/null || die 'the main checkout has no commits'
     case "$branch" in */*|.[bB][aA][rR][eE]|.[gG][iI][tT]) die "cannot use $branch as a directory name" ;; esac
-    for state in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer BISECT_START index.lock modules; do
+    # REBASE_HEAD can outlive a rebase. Git keeps the active state in rebase-apply or rebase-merge.
+    for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer BISECT_START index.lock modules; do
         [ ! -e ".git/$state" ] || die "cannot convert with .git/$state present"
     done
     [ -z "$(git rev-parse --shared-index-path)" ] || die 'split index is not supported'
@@ -1164,8 +1166,11 @@ cmd_convert() {
                 echo "  $path -> $name/" ;;
         esac
     done <<<"$listing"
-    [ "$dry" = 0 ] || return 0
-    typed || die 'conversion requires confirmation in a terminal; use --dry-run to preview'
+    if [ "$apply" = 0 ]; then
+        echo 'Dry run. To back up and convert, run: wt convert --apply'
+        return 0
+    fi
+    typed || die 'conversion requires confirmation in a terminal; use wt convert to preview'
     confirm 'Stop all writers before continuing. Back up and convert?' || return 1
     convert_layout
 }
