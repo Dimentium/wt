@@ -40,6 +40,12 @@ into `project/main/`. A `.git` file points to `.bare`. Each `project.worktrees/N
 to `project/NAME`. Reopen terminals and editors at the new paths. Check `wt list` and
 `git status` in each worktree. Update any tools that use absolute paths.
 
+The bare `HEAD` points to `refs/heads/_no_base` without creating a branch or commit.
+Conversion refuses an existing local `_no_base` branch. Each checkout keeps its branch and
+`origin/HEAD` stays unchanged. Without `origin`, `wt done` protects the original checkout
+branch recorded in `wt.defaultBranch`. Run commands that need a commit, such as `git log`,
+inside a worktree. When cloning from this local repository, specify a branch with `-b`.
+
 The command keeps the index, local changes, untracked and ignored files. Before moving files,
 it copies the checkout and all linked worktrees to `project.backup.XXXXXX` next to the clone.
 Allow space for a full copy. Keep it until you verify the result. It is a file backup, not
@@ -49,6 +55,15 @@ of `worktrees` to their original paths before using Git again.
 
 Use a normal checkout on a branch without `/`. Finish any merge or rebase first. Locked,
 missing or non-sibling worktrees, submodules and custom worktree configuration are not supported.
+
+## Change HEAD in an existing bare repository
+
+Run `wt unborn` in the bare repository, not in a checkout. If the root has no `.git` pointer,
+run it inside `.bare/`. Review the preview, then run `wt unborn --apply` and confirm.
+The command saves the previous branch name in `wt.defaultBranch` and points bare `HEAD`
+at the unborn `_no_base`. It does not move files or change checkout branches. Running it
+again leaves the saved branch unchanged. As with `wt convert`, use this for local repositories,
+not a server that clients clone without specifying a branch.
 
 ## Settings
 

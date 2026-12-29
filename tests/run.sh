@@ -355,7 +355,7 @@ for layout in normal bare; do
         out="$(typed -- fish --no-config -c "source $repo/functions/wt.fish; wt open nothing; echo \"code \$status in \$PWD\"")"
         has "the function keeps the code" "$out" "code 1 in $main_tree"
         complete_wt() { fish --no-config -c "source $repo/completions/wt.fish; complete -C '$1'" | cut -f 1 | tr '\n' ' '; }
-        is "commands" "$(complete_wt 'wt ')" "convert done get list new open "
+        is "commands" "$(complete_wt 'wt ')" "convert done get list new open unborn "
         has "branches of origin" "$(complete_wt 'wt new ')" "rel_13_1_main"
         has "worktrees" "$(complete_wt 'wt done 13-1-a')" "13-1-agent"
         has "options" "$(complete_wt 'wt done --')" "--no-distill"
@@ -442,7 +442,12 @@ before="$(git status --porcelain --ignored)"
 git worktree lock "$clone.worktrees/fix"
 refused locked locked wt convert -n
 git worktree unlock "$clone.worktrees/fix"
+git branch _no_base
+refused 'existing _no_base' 'already exists' wt convert
+git branch -qd _no_base
 has preview "$(wt convert --dry-run)" 'main checkout -> main/'
+has 'preview HEAD' "$(wt convert)" 'bare HEAD -> _no_base'
+is 'preview keeps HEAD' "$(git symbolic-ref HEAD)" refs/heads/main
 is 'default preview' "$(typed -- wt convert)" "$(wt convert --dry-run)"
 has 'apply hint' "$(wt convert)" 'wt convert --apply'
 refused 'conflicting options' 'usage:' wt convert --dry-run --apply
@@ -453,6 +458,11 @@ out="$(typed 'Back up and convert?' y -- wt convert --apply 2>&1)" || bad "conve
 there backup "$clone".backup.*/checkout/.git/index
 there 'backup of fix' "$clone".backup.*/worktrees/fix/TASK.local.md
 is bare "$(git rev-parse --is-bare-repository)" true
+is 'unborn HEAD' "$(git symbolic-ref HEAD)" refs/heads/_no_base
+is 'no placeholder branch' "$(git branch --list _no_base)" ''
+is 'checkout HEAD' "$(git -C main symbolic-ref HEAD)" refs/heads/main
+refused 'reserved name' 'reserved for the bare HEAD' wt new main _no_base --no-open
+refused 'protect original branch' 'default branch' wt done -n main
 is index "$(git -C main status --porcelain --ignored)" "$before"
 is stash "$(git rev-parse --verify -q refs/stash)" "$stash"
 is config "$(branch_config fix wtReleaseLine)" main
@@ -466,6 +476,9 @@ there 'new layout' fresh/.git
 git init -q "$work/single"
 cd "$work/single" || exit 1
 commit_in . main
+git remote add origin "$origin"
+git fetch -q origin
+git remote set-head origin main
 git rev-parse HEAD >.git/REBASE_HEAD
 for state in rebase-merge rebase-apply; do
     mkdir ".git/$state"
@@ -478,7 +491,32 @@ refused collision 'duplicate destination' wt convert -n
 git worktree remove "$work/single.worktrees/main"
 out="$(typed 'Back up and convert?' y -- wt convert --apply 2>&1)" || bad "single checkout: $out"
 there 'file named after branch' main/main
+is 'preserve origin HEAD' "$(git symbolic-ref refs/remotes/origin/HEAD)" refs/remotes/origin/main
+is 'unborn with origin' "$(git symbolic-ref HEAD)" refs/heads/_no_base
 is 'clean checkout' "$(git -C main status --porcelain)" ''
+
+layout=unborn
+refused 'already unborn' 'usage:' wt unborn --apply -n
+has 'already converted' "$(wt unborn)" 'already unborn'
+cd main || exit 1
+refused checkout 'not a checkout' wt unborn
+git clone -q --bare . "$work/existing/.bare"
+cd "$work/existing" || exit 1
+echo 'gitdir: ./.bare' >.git
+git worktree add -q main main
+git branch _no_base
+refused collision 'already exists' wt unborn
+git branch -qd _no_base
+has preview "$(wt unborn)" 'wt unborn --apply'
+refused confirmation 'requires confirmation' wt unborn --apply
+is 'preview keeps HEAD' "$(git symbolic-ref HEAD)" refs/heads/main
+is 'preview keeps config' "$(git config --local wt.defaultBranch)" ''
+out="$(typed 'Change bare HEAD?' y -- wt unborn --apply 2>&1)" || bad "unborn: $out"
+is 'bare HEAD' "$(git symbolic-ref HEAD)" refs/heads/_no_base
+is 'checkout unaffected' "$(git -C main symbolic-ref HEAD)" refs/heads/main
+is 'no new branch' "$(git branch --list _no_base)" ''
+has repeat "$(wt unborn --apply)" 'already unborn'
+is 'saved branch' "$(git config --local wt.defaultBranch)" main
 
 layout="-"
 cd "$work" || exit 1

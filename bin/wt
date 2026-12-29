@@ -44,6 +44,7 @@ usage: wt COMMAND [OPTIONS] [ARGUMENTS]
   open [NAME]         open a worktree in this terminal or in a space of Herdr
   list, ls            show the worktrees of the repository
   convert [--apply]   preview or apply conversion to the .bare layout
+  unborn [--apply]    point an existing bare HEAD at the unborn _no_base
   done [NAME]         close a finished task: remove the worktree and the local branch
 
 What is not given is asked. wt --help has the options and the settings.
@@ -57,6 +58,7 @@ usage: wt new  [--here | --new-space | --no-open] [BASE] [NAME]
        wt open [--here | --new-space] [NAME]
        wt list | wt ls
        wt convert [-n | --apply]
+       wt unborn [-n | --apply]
        wt done [-n] [--yes | --no-distill] [NAME]
 
 wt new   creates the branch NAME from BASE in a new worktree and makes its task memory.
@@ -95,6 +97,10 @@ wt convert  run at the root of a normal clone. Move the checkout and its sibling
   the repository. Keep it until you have checked the result.
   -n, --dry-run   check and show the moves without writing anything (default)
   --apply         ask for confirmation, then back up and convert
+
+wt unborn  run in an existing bare repository. Preview the change of HEAD to _no_base.
+  --apply         confirm and save the old branch as wt.defaultBranch, then switch bare HEAD
+                  without creating a branch or commit or changing any checkout
 
 wt done  closes a finished task. It fetches origin, shows what it found and asks.
   NAME            the branch or the directory name. Not given: the current worktree
@@ -182,10 +188,15 @@ is_line() {
 }
 
 # The branch that origin shows first (main, master): not a task either. Without origin the one of the
-# main checkout or of the bare directory.
+# main checkout or of the bare directory before conversion.
 is_default() {
+    local default
     if [ "$no_origin" = 1 ]; then
-        [ "$1" = "$(git --git-dir="$common" symbolic-ref --quiet --short HEAD 2>/dev/null)" ]
+        default="$(git --git-dir="$common" symbolic-ref --quiet --short HEAD 2>/dev/null)"
+        if [ "$default" = _no_base ]; then
+            default="$(git config --local --get wt.defaultBranch)"
+        fi
+        [ "$1" = "$default" ]
         return
     fi
     [ "origin/$1" = "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" ]
@@ -550,6 +561,10 @@ read_options() {
 
 # ---------------------------------------------------------------------------------------------- wt new
 
+reserved_head() {
+    [ "$1" = _no_base ] && [ "$(git --git-dir="$common" symbolic-ref -q HEAD)" = refs/heads/_no_base ]
+}
+
 # Prints the reason when the name of the new branch is not acceptable. Needs base_id and prefix_hint.
 name_problem() {
     local name="$1" normalized other i=0
@@ -557,6 +572,7 @@ name_problem() {
     case "$name" in
         */*) echo "the name must not contain \"/\": the directory gets the same name"; return ;;
     esac
+    reserved_head "$name" && { echo "$name is reserved for the bare HEAD"; return; }
     git check-ref-format --branch "$name" >/dev/null 2>&1 \
         || { echo "git does not accept \"$name\" as a branch name"; return; }
     git show-ref --verify --quiet "refs/heads/$name" \
@@ -738,6 +754,7 @@ cmd_get() {
 
     git show-ref --verify --quiet "refs/remotes/origin/$name" \
         || die "no branch $name on origin (a new task is started with wt new)"
+    reserved_head "$name" && die "$name is reserved for the bare HEAD"
     is_line "$name" && die "$name is a release line; a task is started from it with wt new"
     case "$name" in
         */*) die "the name $name contains \"/\": the directory must have the name of the branch" ;;
@@ -1078,6 +1095,53 @@ To close it without that: wt done --no-distill $(basename "$path")"
     fi
 }
 
+# --------------------------------------------------------------------------------- wt unborn and convert
+
+# The caller declares a local apply flag. Both commands preview unless explicitly requested.
+read_apply() {
+    local cmd=$1
+    shift
+    case "$#:${1:-}" in
+        0:|1:-n|1:--dry-run) apply=0 ;;
+        1:--apply) apply=1 ;;
+        *) die "usage: wt $cmd [-n | --dry-run | --apply]" ;;
+    esac
+}
+
+check_placeholder() {
+    git show-ref --verify --quiet refs/heads/_no_base && die 'local branch _no_base already exists'
+    return 0
+}
+
+set_unborn() {
+    git config --local wt.defaultBranch "$1" && git symbolic-ref HEAD refs/heads/_no_base
+}
+
+cmd_unborn() {
+    local apply ref
+    read_apply unborn "$@"
+    [ "$(git rev-parse --is-bare-repository 2>/dev/null)" = true ] || die 'run in a bare repository, not a checkout'
+    ref="$(git symbolic-ref -q HEAD)" || die 'detached bare HEAD'
+    check_placeholder
+    case "$ref" in
+        refs/heads/_no_base) echo 'Bare HEAD is already unborn at _no_base.'; return 0 ;;
+        refs/heads/*) ;;
+        *) die "unexpected bare HEAD: $ref" ;;
+    esac
+    git show-ref --verify --quiet "$ref" || die "bare HEAD has no existing branch: $ref"
+    echo "$(git rev-parse --absolute-git-dir): bare HEAD ${ref#refs/heads/} -> _no_base (unborn)"
+    echo "  wt.defaultBranch = ${ref#refs/heads/}"
+    if [ "$apply" = 0 ]; then
+        echo 'Dry run. To change bare HEAD, run: wt unborn --apply'
+        return 0
+    fi
+    typed || die 'changing bare HEAD requires confirmation in a terminal'
+    confirm 'Change bare HEAD?' || return 1
+    [ "$(git symbolic-ref -q HEAD)" = "$ref" ] || die 'bare HEAD changed; try again'
+    check_placeholder
+    set_unborn "${ref#refs/heads/}"
+}
+
 # ------------------------------------------------------------------------------------------ wt convert
 
 # Keep the root directory itself: the caller's shell stays there. Never check out files over
@@ -1111,17 +1175,14 @@ convert_layout() (
     for path in "${paths[@]:1}"; do
         git worktree move "$path" "$root/${path##*/}"
     done
+    set_unborn "$branch"
     git worktree list
 )
 
 cmd_convert() {
     local apply=0 branch record path name existing listing state
     local -a paths names
-    case "$#:${1:-}" in
-        0:|1:-n|1:--dry-run) ;;
-        1:--apply) apply=1 ;;
-        *) die 'usage: wt convert [-n | --dry-run | --apply]' ;;
-    esac
+    read_apply convert "$@"
     find_repo
     [ "$common" = "$root/.git" ] && [ -d .git ] && [ ! -L .git ] && [ "$(pwd -P)" = "$root" ] \
         && [ "$(git rev-parse --is-bare-repository)" = false ] || die 'run at the root of a normal clone'
@@ -1132,6 +1193,7 @@ cmd_convert() {
     branch="$(git symbolic-ref -q HEAD)" || die 'detached HEAD in the main checkout'
     branch=${branch#refs/heads/}
     git rev-parse --verify -q HEAD >/dev/null || die 'the main checkout has no commits'
+    check_placeholder
     case "$branch" in */*|.[bB][aA][rR][eE]|.[gG][iI][tT]) die "cannot use $branch as a directory name" ;; esac
     # REBASE_HEAD can outlive a rebase. Git keeps the active state in rebase-apply or rebase-merge.
     for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer BISECT_START index.lock modules; do
@@ -1144,6 +1206,7 @@ cmd_convert() {
     path=$root
     echo "Convert $root to the .bare layout:"
     echo "  .git/ -> .bare/"
+    echo "  bare HEAD -> _no_base (unborn, no branch or commit)"
     echo "  main checkout -> $branch/"
     while IFS= read -r record; do
         case "$record" in
@@ -1184,6 +1247,7 @@ case "${1:-}" in
     list|ls)   shift; cmd_list "$@" ;;
     done)      shift; cmd_done "$@" ;;
     convert)   shift; cmd_convert "$@" ;;
+    unborn)    shift; cmd_unborn "$@" ;;
     -h|--help|help) usage ;;
     "")        usage_short >&2; exit 1 ;;
     *)         die "unknown command: $1 (see wt --help)" ;;
